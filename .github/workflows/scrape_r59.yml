@@ -2,8 +2,8 @@ name: Scrape SEC Form 59-2 (Auto 1000D)
 
 on:
   schedule:
-    # 13:00 UTC = 20:00 น. เวลาไทย (จันทร์-ศุกร์)
-    - cron: "0 13 * * 1-5"
+    # 17:07 UTC (วันอาทิตย์-ศุกร์) = 00:07 น. เวลาไทย (วันจันทร์-เสาร์)
+    - cron: '07 17 * * 0-5'
   workflow_dispatch:
     inputs:
       lookback_days:
