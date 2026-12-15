@@ -1,15 +1,15 @@
 import os
 import re
+import sys
 import time
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import urljoin
 
 import pandas as pd
-import requests
 from bs4 import BeautifulSoup
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
+from curl_cffi import requests as cffi_requests
 
+HOME_URL = "https://market.sec.or.th/public/idisc/th/r59"
 BASE_URL = "https://market.sec.or.th/public/idisc/th/Viewmore/r59-2"
 OUTPUT_FILE = "data/sec_r59.csv"
 
@@ -21,22 +21,20 @@ TEXT_COLS = [
 NUM_COLS = ["volume", "price", "value"]
 
 
-def get_session() -> requests.Session:
-    session = requests.Session()
-    retries = Retry(
-        total=3,
-        backoff_factor=2,
-        status_forcelist=[429, 500, 502, 503, 504],
-    )
-    session.mount("https://", HTTPAdapter(max_retries=retries))
+def get_session() -> cffi_requests.Session:
+    session = cffi_requests.Session(impersonate="chrome")
     session.headers.update({
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/131.0.0.0 Safari/537.36"
-        ),
-        "Accept-Language": "th-TH,th;q=0.9,en;q=0.8",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "Accept-Language": "th-TH,th;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Referer": HOME_URL,
+        "Upgrade-Insecure-Requests": "1",
     })
+    # แวะหน้าหลักเพื่อรับ Cookie ก่อน
+    try:
+        warm = session.get(HOME_URL, timeout=30)
+        print(f"Warm-up {HOME_URL} -> HTTP {warm.status_code}")
+    except Exception as e:
+        print(f"Warm-up warning: {e}")
     return session
 
 
@@ -54,7 +52,6 @@ def parse_number(value: str):
 
 
 def parse_thai_date(date_str: str) -> str:
-    """แปลงวันที่ DD/MM/2569 -> 2026-10-05"""
     try:
         d, m, y = date_str.strip().split("/")
         year_ce = int(y) - 543 if int(y) > 2400 else int(y)
@@ -71,15 +68,20 @@ def generate_date_chunks(start_date: date, end_date: date, chunk_days: int = 60)
         curr = chunk_end + timedelta(days=1)
 
 
-def fetch_chunk(session: requests.Session, date_from: str, date_to: str, date_type: str = "1") -> list[dict]:
+def fetch_chunk(session: cffi_requests.Session, date_from: str, date_to: str, date_type: str = "1") -> list[dict]:
     params = {
         "DateType": date_type,
         "DateFrom": date_from,
         "DateTo": date_to,
     }
     resp = session.get(BASE_URL, params=params, timeout=45)
-    resp.raise_for_status()
-    resp.encoding = resp.apparent_encoding or "utf-8"
+
+    if resp.status_code != 200:
+        server_hdr = resp.headers.get("server", "unknown")
+        snippet = " ".join(resp.text[:300].split())
+        raise RuntimeError(
+            f"HTTP {resp.status_code} (server={server_hdr}) | body={snippet}"
+        )
 
     soup = BeautifulSoup(resp.text, "lxml")
     records = []
@@ -143,8 +145,6 @@ def main():
 
     file_exists = os.path.exists(OUTPUT_FILE)
 
-    # ถ้ายังไม่มีไฟล์ หรือสั่ง Force Full Refresh -> ดึงย้อนหลัง 1,000 วัน
-    # ถ้ามีไฟล์แล้ว -> ดึงเพิ่มเฉพาะ 14 วันล่าสุด
     if not file_exists or force_full:
         start_date = today - timedelta(days=lookback_days)
         mode = f"FULL BACKFILL ({lookback_days} days)"
@@ -157,16 +157,21 @@ def main():
 
     session = get_session()
     all_records = []
+    consecutive_errors = 0
 
     for idx, (c_from, c_to) in enumerate(chunks, start=1):
         try:
             rows = fetch_chunk(session, c_from, c_to, date_type)
             all_records.extend(rows)
+            consecutive_errors = 0
             print(f"[{idx}/{len(chunks)}] {c_from} -> {c_to}: {len(rows)} rows")
         except Exception as e:
+            consecutive_errors += 1
             print(f"[{idx}/{len(chunks)}] ERROR {c_from} -> {c_to}: {e}")
+            if consecutive_errors >= 2:
+                print("Aborting early due to repeated HTTP errors.")
+                sys.exit(1)
 
-        # พักเล็กน้อยระหว่างรอบเพื่อไม่ให้ยิงเซิร์ฟเวอร์ถี่เกินไป
         if idx < len(chunks):
             time.sleep(1.5)
 
@@ -174,8 +179,8 @@ def main():
     print(f"Total newly fetched rows: {len(df_new)}")
 
     if df_new.empty and not file_exists:
-        print("No data fetched. Exiting.")
-        return
+        print("No data fetched on initial run. Failing job.")
+        sys.exit(1)
 
     if file_exists and not force_full:
         df_old = normalize_df(pd.read_csv(OUTPUT_FILE, encoding="utf-8-sig", dtype=str))
@@ -183,7 +188,6 @@ def main():
     else:
         df_all = df_new
 
-    # ตัดรายการซ้ำ
     df_all = df_all.drop_duplicates(
         subset=[
             "company", "executive", "relationship", "security_type",
@@ -192,12 +196,10 @@ def main():
         keep="last",
     )
 
-    # (Optional) ตัดข้อมูลเก่าเกิน 1,000 วันออก หากต้องการให้เป็น Rolling Window ตลอดเวลา
     if keep_rolling_window:
         cutoff_date = (today - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
         df_all = df_all[df_all["transaction_date"] >= cutoff_date]
 
-    # เรียงลำดับจากวันที่ทำรายการล่าสุดขึ้นก่อน
     df_all = df_all.sort_values(
         by=["transaction_date", "symbol", "executive"],
         ascending=[False, True, True],
