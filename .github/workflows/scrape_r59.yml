@@ -1,0 +1,58 @@
+name: Scrape SEC Form 59-2 (Auto 1000D)
+
+on:
+  schedule:
+    # 13:00 UTC = 20:00 น. เวลาไทย (จันทร์-ศุกร์)
+    - cron: "0 13 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      lookback_days:
+        description: "จำนวนวันย้อนหลังสำหรับการดึงครั้งแรก / Force Refresh"
+        required: false
+        default: "1000"
+      force_full_refresh:
+        description: "บังคับดึงข้อมูลใหม่ทั้งหมดตามจำนวนวันย้อนหลัง"
+        type: boolean
+        required: false
+        default: false
+      keep_rolling_window:
+        description: "ตัดข้อมูลที่เก่ากว่า lookback_days ทิ้ง (Rolling Window)"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run scraper
+        env:
+          LOOKBACK_DAYS: ${{ inputs.lookback_days || '1000' }}
+          INCREMENTAL_DAYS: "14"
+          CHUNK_DAYS: "60"
+          DATE_TYPE: "1"
+          FORCE_FULL_REFRESH: ${{ inputs.force_full_refresh || 'false' }}
+          KEEP_ROLLING_WINDOW: ${{ inputs.keep_rolling_window || 'false' }}
+        run: python scrape_r59.py
+
+      - name: Commit and push changes
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add data/sec_r59.csv
+          git diff --staged --quiet || git commit -m "Update SEC Form 59-2 ($(date +'%Y-%m-%d'))"
+          git push
